@@ -1,0 +1,41 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Do **not** paste credentials, tokens, real repository contents, or private endpoints. Use placeholders."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include Git commands, storage type (WebDAV/S3), and client versions.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: GitOL version
+      description: Output of `gitol version`.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, Docker, Git version, browser (if UI related).
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs
+      description: Remove secrets, tokens, and private data before pasting.
+      render: text

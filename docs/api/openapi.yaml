@@ -1,0 +1,1701 @@
+openapi: 3.1.0
+info:
+  title: GitOL API
+  version: 0.0.1
+  summary: REST and Git Smart HTTP contract for GitOL v0.0.1
+  description: |
+    GitOL is a single-admin, storage-native Git hosting service. The REST API is served
+    under `/api/v1`; Git Smart HTTP is served at `/<owner>/<repo>.git/...`; the embedded
+    web interface is served at `/ui/`.
+
+    **Authentication**
+    - Browser sessions: `POST /api/v1/auth/login` sets the `gitol_session` cookie (`HttpOnly`,
+      `SameSite=Lax`, `Secure` on HTTPS) and returns a per-session CSRF token. Every mutating
+      `/api/v1` request (everything except login) must send that token in `X-GitOL-CSRF`.
+      The `Origin` header, when present, must match `public_url` (or `allowed_origins`).
+    - Personal access tokens (PAT): `Authorization: Bearer gitol_pat_...`. PATs carry scopes
+      `repo:read` or `repo:write` and can only access repository endpoints. They can never
+      access admin endpoints (tokens, storages, system, events, password change) or `/api/v1/auth/me`.
+    - Git Smart HTTP uses HTTP Basic authentication: any username (typically the owner)
+      and a PAT as the password. Session cookies are not accepted on Git routes.
+
+    **Errors** are JSON envelopes `{"error":{"code","message","details"}}`. The web UI localizes
+    by `code`. Probe endpoints return HTTP 200 with `{ok, probe?, error?}`.
+
+    **Pagination**: `limit` (default 30, max 100) with the opaque `cursor` returned as
+    `next_cursor` (commits only). Browse endpoints use query parameters `ref` and `path`
+    rather than path segments, so branch names containing `/` work.
+servers:
+  - url: http://127.0.0.1:7280
+    description: Default local instance
+tags:
+  - name: Health
+  - name: Auth
+  - name: Tokens
+  - name: Storages
+  - name: Repositories
+  - name: Browse
+  - name: Snapshots
+  - name: System
+  - name: Git Smart HTTP
+
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Liveness probe
+      security: []
+      responses:
+        '200':
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, version]
+                properties:
+                  status: { type: string, const: ok }
+                  version: { type: string }
+  /readyz:
+    get:
+      tags: [Health]
+      summary: Readiness probe
+      description: Checks that the local data directory is writable. Remote storage reachability is reported separately in system status.
+      security: []
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, const: ready }
+                  version: { type: string }
+        '503':
+          description: Data directory is not writable
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+                  error: { type: string }
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Sign in as administrator
+      description: Sets the `gitol_session` cookie. Rate limited per IP after repeated failures. `Origin` must match `public_url` when present.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200':
+          description: Signed in
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+              description: '`gitol_session=<token>; Path=/; HttpOnly; SameSite=Lax` (+ `Secure` on HTTPS)'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429':
+          description: Too many failed attempts
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Sign out the current session
+      security:
+        - cookieAuth: []
+      parameters: [{ $ref: '#/components/parameters/CsrfHeader' }]
+      responses:
+        '204': { description: Session revoked and cookie cleared }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      summary: Current admin identity and CSRF token
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Authenticated admin session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/auth/password:
+    post:
+      tags: [Auth]
+      summary: Change the admin password
+      description: Verifies the current password, atomically replaces the hash and revokes all sessions (including the current one). PATs stay valid.
+      security:
+        - cookieAuth: []
+      parameters: [{ $ref: '#/components/parameters/CsrfHeader' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasswordChangeRequest' }
+      responses:
+        '204': { description: Password changed; all sessions revoked }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/tokens:
+    get:
+      tags: [Tokens]
+      summary: List personal access tokens (admin session only)
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Tokens without secrets
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Token' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Tokens]
+      summary: Create a personal access token
+      description: Returns the plaintext PAT exactly once. Only SHA-512(secret) is stored.
+      security:
+        - cookieAuth: []
+      parameters: [{ $ref: '#/components/parameters/CsrfHeader' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TokenCreateRequest' }
+      responses:
+        '201':
+          description: Token created; copy the secret now
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenCreateResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/tokens/{id}:
+    delete:
+      tags: [Tokens]
+      summary: Revoke a personal access token
+      security:
+        - cookieAuth: []
+      parameters:
+        - { $ref: '#/components/parameters/CsrfHeader' }
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204': { description: Token revoked }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/storages:
+    get:
+      tags: [Storages]
+      summary: List storage connections (masked configs, probe state, repo counts)
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Storage connections sorted by id
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/StorageView' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Storages]
+      summary: Add a storage connection
+      description: Synchronously probes the candidate config (up to ~20s), then performs the exclusive manifest claim (`initialize`) or reads the existing manifest (`attach`). Saves config and probe cache only on success. Secrets are write-only.
+      security:
+        - cookieAuth: []
+      parameters: [{ $ref: '#/components/parameters/CsrfHeader' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StorageInput' }
+      responses:
+        '201':
+          description: Connection saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StorageView' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: '`storage_id_exists`, `storage_already_initialized`, `storage_incomplete`, `storage_invalid`, `unsupported_format_version`, or `storage_root_exists`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: Storage unavailable, unauthorized, or not writable (limited capabilities with `coordination=auto`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /api/v1/storages/test:
+    post:
+      tags: [Storages]
+      summary: Probe an unsaved storage candidate synchronously
+      description: Performs the full capability probe (negative tests included) without saving config, initializing a manifest or writing the probe cache. Returns HTTP 200 with `{ok, probe?, error?}`.
+      security:
+        - cookieAuth: []
+      parameters: [{ $ref: '#/components/parameters/CsrfHeader' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StorageInput' }
+      responses:
+        '200':
+          description: Probe result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeHTTPResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/storages/{id}:
+    get:
+      tags: [Storages]
+      summary: Get one storage connection
+      security:
+        - cookieAuth: []
+      parameters:
+        - { $ref: '#/components/parameters/StorageId' }
+      responses:
+        '200':
+          description: Storage connection
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StorageView' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Storages]
+      summary: Edit a storage connection (re-probed synchronously)
+      description: Probe candidate config, validate existing manifest, then atomically save. Empty secret fields keep existing credentials.
+      security:
+        - cookieAuth: []
+      parameters:
+        - { $ref: '#/components/parameters/CsrfHeader' }
+        - { $ref: '#/components/parameters/StorageId' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StoragePatch' }
+      responses:
+        '200':
+          description: Updated connection
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StorageView' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: '`storage_root_exists`, `storage_invalid`, `unsupported_format_version`, or manifest no longer readable'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: Probe failed or limited capabilities without single-writer
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    delete:
+      tags: [Storages]
+      summary: Remove a local storage connection
+      description: Only removes local config and probe cache entry; cloud data is untouched. Refused while repositories exist on the connection.
+      security:
+        - cookieAuth: []
+      parameters:
+        - { $ref: '#/components/parameters/CsrfHeader' }
+        - { $ref: '#/components/parameters/StorageId' }
+      responses:
+        '204': { description: Connection removed }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Storage still has repositories
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /api/v1/storages/{id}/test:
+    post:
+      tags: [Storages]
+      summary: Re-probe a saved storage connection synchronously
+      description: Refreshes the probe cache on success. On failure returns HTTP 200 with `ok=false` and error details; the previous cache entry is not silently marked valid.
+      security:
+        - cookieAuth: []
+      parameters:
+        - { $ref: '#/components/parameters/CsrfHeader' }
+        - { $ref: '#/components/parameters/StorageId' }
+      responses:
+        '200':
+          description: Probe result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProbeHTTPResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/storages/{id}/refresh:
+    post:
+      tags: [Storages]
+      summary: Refresh repository catalog for a storage connection
+      security:
+        - cookieAuth: []
+      parameters:
+        - { $ref: '#/components/parameters/CsrfHeader' }
+        - { $ref: '#/components/parameters/StorageId' }
+      responses:
+        '200':
+          description: Refreshed storage view
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StorageView' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/repos:
+    get:
+      tags: [Repositories]
+      summary: List logical repositories across all cloud connections
+      description: PAT requires `repo:read`. Each item is one logical repository with its cloud connections and sync status.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:read]
+      parameters:
+        - name: q
+          in: query
+          schema: { type: string }
+          description: Substring filter on repository name or description
+      responses:
+        '200':
+          description: Repositories
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/RepoListItem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Repositories]
+      summary: Create a logical repository on one or more clouds
+      description: PAT requires `repo:write`. Creation is the single conditional write of `state.json` (or MKCOL claim + write in server-lock mode); concurrent creates produce exactly one winner.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:write]
+      parameters: [{ $ref: '#/components/parameters/CsrfHeader' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateRepoRequest' }
+      responses:
+        '201':
+          description: Repository created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RepoDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Repository exists, incomplete residue, or corrupt state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: Storage busy/unavailable/not writable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /api/v1/repos/{owner}/{repo}:
+    parameters:
+      - { $ref: '#/components/parameters/Owner' }
+      - { $ref: '#/components/parameters/Repo' }
+    get:
+      tags: [Repositories]
+      summary: Repository detail
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:read]
+      responses:
+        '200':
+          description: Repository detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RepoDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Repositories]
+      summary: Update per-repository owner / description / default branch
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:write]
+      parameters: [{ $ref: '#/components/parameters/CsrfHeader' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PatchRepoRequest' }
+      responses:
+        '200':
+          description: Updated repository detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RepoDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Concurrent write (repo_busy)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: Storage busy/unavailable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    delete:
+      tags: [Repositories]
+      summary: Delete a logical repository and all cloud copies
+      description: '`confirm` must equal `<owner>/<repo>`. Cancels per-cloud workers, deletes every connected cloud copy (state.json first, then prefix), and removes the local registry/working repo/queue.'
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:write]
+      parameters:
+        - { $ref: '#/components/parameters/CsrfHeader' }
+        - name: confirm
+          in: query
+          required: true
+          schema: { type: string }
+          description: '`owner/repo` confirmation string'
+      responses:
+        '204': { description: Deleted or cleaned }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Confirmation mismatch or busy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: Storage busy/unavailable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /api/v1/repos/{owner}/{repo}/connections:
+    parameters:
+      - { $ref: '#/components/parameters/Owner' }
+      - { $ref: '#/components/parameters/Repo' }
+    post:
+      tags: [Repositories]
+      summary: Add a cloud connection and copy current content
+      description: PAT requires `repo:write`. If the target has the same repo_id it is linked; if absent an empty state is created; different content under the same name is rejected. All current files are queued for per-file background upload and verification.
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:write]
+      parameters: [{ $ref: '#/components/parameters/CsrfHeader' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [storage]
+              properties:
+                storage: { type: string }
+      responses:
+        '201':
+          description: Connection added; sync runs in background
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RepoDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Connection exists, repository name conflict, or target unavailable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /api/v1/repos/{owner}/{repo}/connections/{storage}:
+    parameters:
+      - { $ref: '#/components/parameters/Owner' }
+      - { $ref: '#/components/parameters/Repo' }
+      - { $ref: '#/components/parameters/ConnectionStorage' }
+    delete:
+      tags: [Repositories]
+      summary: Remove a cloud connection and delete its cloud copy
+      description: PAT requires `repo:write`. Cancels in-flight uploads, deletes the cloud copy and staging/queue state, and detaches the connection. The last connection cannot be removed (`last_connection`).
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:write]
+      parameters: [{ $ref: '#/components/parameters/CsrfHeader' }]
+      responses:
+        '200':
+          description: Remaining repository detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RepoDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Last connection or storage unavailable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /api/v1/repos/{owner}/{repo}/connections/{storage}/sync:
+    parameters:
+      - { $ref: '#/components/parameters/Owner' }
+      - { $ref: '#/components/parameters/Repo' }
+      - { $ref: '#/components/parameters/ConnectionStorage' }
+    post:
+      tags: [Repositories]
+      summary: Retry / wake the per-file upload queue for one cloud connection
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:write]
+      parameters: [{ $ref: '#/components/parameters/CsrfHeader' }]
+      responses:
+        '200':
+          description: Repository detail with connection re-queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RepoDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/repos/{owner}/{repo}/branches:
+    get:
+      tags: [Repositories]
+      summary: List branches
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:read]
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+      responses:
+        '200':
+          description: Branches with default-branch flag
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BranchesResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/repos/{owner}/{repo}/branches/{name}:
+    delete:
+      tags: [Repositories]
+      summary: Delete a non-default branch (web transaction)
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:write]
+      parameters:
+        - { $ref: '#/components/parameters/CsrfHeader' }
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+          description: Branch name without `refs/heads/` (may contain `/`)
+      responses:
+        '200':
+          description: New snapshot committed; updated repo detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RepoDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Default branch protected or repo busy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: Storage unavailable/busy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /api/v1/repos/{owner}/{repo}/tags:
+    get:
+      tags: [Repositories]
+      summary: List tags (peeled commit for annotated tags)
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:read]
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+      responses:
+        '200':
+          description: Tags
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TagsResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/repos/{owner}/{repo}/tags/{name}:
+    delete:
+      tags: [Repositories]
+      summary: Delete a tag (web transaction)
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:write]
+      parameters:
+        - { $ref: '#/components/parameters/CsrfHeader' }
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: New snapshot committed; updated repo detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RepoDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Repo busy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: Storage unavailable/busy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /api/v1/repos/{owner}/{repo}/tree:
+    get:
+      tags: [Browse]
+      summary: List a directory (or empty repository)
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:read]
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+        - $ref: '#/components/parameters/RefQuery'
+        - $ref: '#/components/parameters/PathQuery'
+      responses:
+        '200':
+          description: Directory entries, latest commit summary, README candidate
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RepoTreeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/repos/{owner}/{repo}/blob:
+    get:
+      tags: [Browse]
+      summary: Read a file preview (UTF-8 text up to 1 MiB)
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:read]
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+        - $ref: '#/components/parameters/RefQuery'
+        - $ref: '#/components/parameters/PathQueryRequired'
+      responses:
+        '200':
+          description: Blob metadata and optional text content
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BlobResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/repos/{owner}/{repo}/raw:
+    get:
+      tags: [Browse]
+      summary: Raw file bytes (downloads and README images)
+      description: '`nosniff`. Text/images are inline with `Content-Security-Policy: default-src ''none''; sandbox`; SVG as `image/svg+xml` under the same CSP. HTML/JS/CSS and binaries are attachments (`application/octet-stream`).'
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:read]
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+        - $ref: '#/components/parameters/RefQuery'
+        - $ref: '#/components/parameters/PathQueryRequired'
+      responses:
+        '200':
+          description: File content
+          headers:
+            Content-Disposition: { schema: { type: string }, description: 'inline for safe text/images, attachment otherwise' }
+            Content-Security-Policy: { schema: { type: string }, description: sandbox CSP for inline responses }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/repos/{owner}/{repo}/commits:
+    get:
+      tags: [Browse]
+      summary: Commit history with path filter and cursor pagination
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:read]
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+        - $ref: '#/components/parameters/RefQuery'
+        - name: path
+          in: query
+          schema: { type: string }
+          description: Only commits touching this path
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 30 }
+        - name: cursor
+          in: query
+          schema: { type: string }
+          description: Opaque cursor from `next_cursor`
+      responses:
+        '200':
+          description: Commits page
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CommitsResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/repos/{owner}/{repo}/commits/{sha}:
+    get:
+      tags: [Browse]
+      summary: Commit detail
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:read]
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+        - { $ref: '#/components/parameters/Sha' }
+      responses:
+        '200':
+          description: Commit detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CommitSummary' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/repos/{owner}/{repo}/commits/{sha}/diff:
+    get:
+      tags: [Browse]
+      summary: Unified diff and file stats for a commit
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:read]
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+        - { $ref: '#/components/parameters/Sha' }
+      responses:
+        '200':
+          description: Diff (may be truncated for very large commits)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiffResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/repos/{owner}/{repo}/archive:
+    get:
+      tags: [Browse]
+      summary: Download a ref as an archive
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:read]
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+        - $ref: '#/components/parameters/RefQuery'
+        - name: format
+          in: query
+          schema: { type: string, enum: [zip, tar.gz], default: tar.gz }
+      responses:
+        '200':
+          description: Streaming archive (attachment)
+          headers:
+            Content-Disposition: { schema: { type: string } }
+          content:
+            application/zip:
+              schema: { type: string, format: binary }
+            application/gzip:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/repos/{owner}/{repo}/snapshots:
+    get:
+      tags: [Snapshots]
+      summary: List locally accepted snapshots/revisions
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:read]
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+      responses:
+        '200':
+          description: Locally retained revisions, newest first (up to 100)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SnapshotsResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/repos/{owner}/{repo}/snapshots/{generation}/restore:
+    post:
+      tags: [Snapshots]
+      summary: Restore a previous local revision into a new revision
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:write]
+      parameters:
+        - { $ref: '#/components/parameters/CsrfHeader' }
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+        - name: generation
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Revision restored and new queue revision enqueued; repository detail is returned
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RepoDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404':
+          description: Repository or local snapshot revision not found (`snapshot_not_found`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /api/v1/repos/{owner}/{repo}/gc:
+    post:
+      tags: [Snapshots]
+      summary: Start garbage collection as a background job
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      x-required-scopes: [repo:write]
+      parameters:
+        - { $ref: '#/components/parameters/CsrfHeader' }
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/Repo' }
+      responses:
+        '202':
+          description: GC job accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/system/status:
+    get:
+      tags: [System]
+      summary: Runtime, cryptography, cache, storages, jobs and residue (admin session)
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: System status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/system/cache/rebuild:
+    post:
+      tags: [System]
+      summary: Rebuild the disposable local cache as a background job
+      security:
+        - cookieAuth: []
+      parameters: [{ $ref: '#/components/parameters/CsrfHeader' }]
+      responses:
+        '202':
+          description: Cache rebuild job accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/v1/jobs/{id}:
+    get:
+      tags: [System]
+      summary: Poll a background job
+      security:
+        - cookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Job snapshot
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/events:
+    get:
+      tags: [System]
+      summary: Server-sent events stream (admin session)
+      description: |
+        `text/event-stream`. Each message has `data: {"type": "...", "data": {...}}` with event types
+        `job.updated`, `storage.changed` and `repo.changed` (actions such as created, updated, restored, gc, deleted).
+        A comment heartbeat is sent every 15 seconds. Events are best-effort and not persisted.
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Event stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /{owner}/{repo}.git/info/refs:
+    get:
+      tags: [Git Smart HTTP]
+      summary: Git ref advertisement (upload-pack / receive-pack)
+      description: Git clients append `.git` to the repository name (optional). Materializes or refreshes the local mirror when needed, then advertises refs. Supports Git protocol v0/v1/v2 via the `Git-Protocol` header.
+      security:
+        - basicAuth: []
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/RepoWithGitSuffix' }
+        - name: service
+          in: query
+          required: true
+          schema: { type: string, enum: [git-upload-pack, git-receive-pack] }
+      responses:
+        '200':
+          description: pkt-line ref advertisement
+          content:
+            application/x-git-upload-pack-advertisement: { schema: { type: string, format: binary } }
+            application/x-git-receive-pack-advertisement: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/GitUnauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /{owner}/{repo}.git/git-upload-pack:
+    post:
+      tags: [Git Smart HTTP]
+      summary: Git fetch/clone (upload-pack)
+      description: Requires a PAT with `repo:read` or `repo:write`. Supports gzip-encoded request bodies.
+      security:
+        - basicAuth: []
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/RepoWithGitSuffix' }
+      responses:
+        '200':
+          description: pkt-line upload-pack result
+          content:
+            application/x-git-upload-pack-result: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/GitUnauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /{owner}/{repo}.git/git-receive-pack:
+    post:
+      tags: [Git Smart HTTP]
+      summary: Git push (durable local staging and per-file cloud upload queue)
+      description: Requires a PAT with `repo:write`. Accepted objects are written to the durable local working repository and changed files are staged into the per-cloud upload queue. Success is returned once local staging completes; cloud uploads, SHA-256 read-back verification and snapshot commits continue in the background with retries. Local staging failures return 5xx and reject the push.
+      security:
+        - basicAuth: []
+      parameters:
+        - { $ref: '#/components/parameters/Owner' }
+        - { $ref: '#/components/parameters/RepoWithGitSuffix' }
+      responses:
+        '200':
+          description: pkt-line receive-pack report after durable local staging
+          content:
+            application/x-git-receive-pack-result: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/GitUnauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Repository busy or ref policy rejection
+          content:
+            text/plain: { schema: { type: string } }
+        '413':
+          description: Push exceeds `server.max_push_bytes`
+          content:
+            text/plain: { schema: { type: string } }
+        '503':
+          description: Local repository unavailable or push concurrency busy
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content:
+            text/plain: { schema: { type: string } }
+
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: gitol_session
+      description: Admin session cookie from `POST /api/v1/auth/login`. Mutating requests must include the session CSRF token in `X-GitOL-CSRF`.
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: gitol_pat_<id>_<secret>
+      description: Personal access token. Scopes are listed on operations (`repo:read`, `repo:write`); admin endpoints reject PATs.
+    basicAuth:
+      type: http
+      scheme: basic
+      description: Git Smart HTTP only. Username is ignored (use the owner slug); password is a personal access token.
+  parameters:
+    CsrfHeader:
+      name: X-GitOL-CSRF
+      in: header
+      required: true
+      schema: { type: string }
+      description: Per-session CSRF token from login or `/api/v1/auth/me` (required for cookie-authenticated mutations; ignored for PAT requests).
+    Storage:
+      name: storage
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,31}$' }
+    Owner:
+      name: owner
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$' }
+    Repo:
+      name: repo
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-z0-9][a-z0-9._-]{0,99}$' }
+    RepoWithGitSuffix:
+      name: repo
+      in: path
+      required: true
+      schema: { type: string }
+      description: Repository name optionally followed by `.git`
+    ConnectionStorage:
+      name: storage
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,31}$' }
+    StorageId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+    Sha:
+      name: sha
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[0-9a-f]{4,64}$' }
+      description: 4-64 lowercase hex characters; full or abbreviated commit OID resolved inside the repository (40 hex for SHA-1, 64 for SHA-256)
+    RefQuery:
+      name: ref
+      in: query
+      schema: { type: string }
+      description: Branch or tag name; defaults to the repository's default branch
+    PathQuery:
+      name: path
+      in: query
+      schema: { type: string }
+      description: Repository-relative POSIX path (no `..`, no leading slash); empty means the root
+    PathQueryRequired:
+      name: path
+      in: query
+      required: true
+      schema: { type: string }
+      description: Repository-relative POSIX path
+  responses:
+    BadRequest:
+      description: Invalid input (`invalid_input`, `invalid_json`, `confirm_required`, `default_branch_protected`, ...)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Unauthorized:
+      description: Missing or invalid session/token (`unauthorized`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Forbidden:
+      description: '`admin_required`, `insufficient_scope`, `csrf_failed`, or `origin_forbidden`'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    NotFound:
+      description: Resource not found (`not_found`, `repo_not_found`, `storage_not_found`, `ref_not_found`, ...)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    GitUnauthorized:
+      description: Basic authentication required/failed
+      headers:
+        WWW-Authenticate: { schema: { type: string, const: 'Basic realm="GitOL"' } }
+      content:
+        text/plain: { schema: { type: string } }
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, examples: [repo_not_found] }
+            message: { type: string, description: Human-readable English message }
+            details: {}
+    ProbeHTTPResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok: { type: boolean }
+        probe:
+          type: object
+          properties:
+            tier: { type: string, enum: [full, limited] }
+            mode: { type: string, enum: [cas, server-lock, single-writer] }
+            capabilities: { $ref: '#/components/schemas/StorageCapabilities' }
+            warnings:
+              type: array
+              items: { type: string }
+        error: { $ref: '#/components/schemas/ErrorDetail' }
+    ErrorDetail:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        details: {}
+    LoginRequest:
+      type: object
+      required: [password]
+      properties:
+        password: { type: string, minLength: 12, maxLength: 256 }
+    LoginResponse:
+      type: object
+      required: [user, csrf_token]
+      properties:
+        user:
+          type: object
+          required: [name, role]
+          properties:
+            name: { type: string, examples: [admin] }
+            role: { type: string, examples: [admin] }
+        csrf_token: { type: string }
+    PasswordChangeRequest:
+      type: object
+      required: [current_password, new_password]
+      properties:
+        current_password: { type: string }
+        new_password: { type: string, minLength: 12, maxLength: 256 }
+    Scope:
+      type: string
+      enum: [repo:read, repo:write]
+    Token:
+      type: object
+      required: [id, label, scopes, created_at]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        scopes:
+          type: array
+          items: { $ref: '#/components/schemas/Scope' }
+        created_at: { type: string, format: date-time }
+        last_used_at: { type: string, format: date-time }
+    TokenCreateRequest:
+      type: object
+      required: [label, scopes]
+      properties:
+        label: { type: string, minLength: 1, maxLength: 100 }
+        scopes:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/Scope' }
+    TokenCreateResponse:
+      type: object
+      required: [token, secret]
+      properties:
+        token: { $ref: '#/components/schemas/Token' }
+        secret: { type: string, description: One-time plaintext token (`gitol_pat_<16hex>_<secret>`) }
+    StorageCapabilities:
+      type: object
+      required: [conditional_put, exclusive_dir, server_lock, read_after_write, multipart]
+      properties:
+        conditional_put: { type: boolean }
+        exclusive_dir: { type: boolean }
+        server_lock: { type: boolean }
+        read_after_write: { type: boolean }
+        multipart: { type: boolean }
+    ProbeView:
+      type: object
+      required: [state]
+      properties:
+        state: { type: string, enum: [verified, unverified, unreachable] }
+        tier: { type: string, enum: [full, limited] }
+        mode: { type: string, enum: [cas, server-lock, single-writer] }
+        capabilities: { $ref: '#/components/schemas/StorageCapabilities' }
+        warnings:
+          type: array
+          items: { type: string }
+        probed_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        error: { type: string }
+    StorageView:
+      type: object
+      required: [id, type, coordination, config, probe, repo_count]
+      properties:
+        id: { type: string }
+        type: { type: string, enum: [s3, webdav] }
+        description: { type: string }
+        coordination: { type: string, enum: [auto, single-writer] }
+        config:
+          type: object
+          description: Masked configuration (no secrets; `has_access_key`, `has_secret_key`, `has_session_token`, `has_password` booleans)
+          additionalProperties: true
+        probe: { $ref: '#/components/schemas/ProbeView' }
+        repo_count: { type: integer }
+    StorageInput:
+      type: object
+      required: [id, type]
+      properties:
+        id: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,31}$' }
+        type: { type: string, enum: [s3, webdav] }
+        description: { type: string }
+        coordination: { type: string, enum: [auto, single-writer], default: auto }
+        mode: { type: string, enum: [attach, initialize], description: Required when creating a storage connection; cloud configs are not bound to an owner }
+        endpoint: { type: string }
+        region: { type: string }
+        bucket: { type: string }
+        prefix: { type: string }
+        path_style: { type: boolean }
+        access_key: { type: string }
+        secret_key: { type: string, writeOnly: true }
+        session_token: { type: string, writeOnly: true }
+        url: { type: string }
+        username: { type: string }
+        password: { type: string, writeOnly: true }
+        ca_cert: { type: string, description: Path to a PEM CA file on the GitOL host }
+    StoragePatch:
+      type: object
+      properties:
+        description: { type: string }
+        coordination: { type: string, enum: [auto, single-writer] }
+        endpoint: { type: string }
+        region: { type: string }
+        bucket: { type: string }
+        prefix: { type: string }
+        path_style: { type: boolean }
+        access_key: { type: string }
+        secret_key: { type: string, writeOnly: true }
+        session_token: { type: string, writeOnly: true }
+        url: { type: string }
+        username: { type: string }
+        password: { type: string, writeOnly: true }
+        ca_cert: { type: string }
+    ConnectionView:
+      type: object
+      required: [storage, status, pending_files, pending_bytes, desired_revision, synced_revision, generation]
+      properties:
+        storage: { type: string }
+        type: { type: string }
+        storage_description: { type: string }
+        coordination: { type: string }
+        tier: { type: string }
+        mode: { type: string }
+        probe_state: { type: string, enum: [verified, unverified, unreachable] }
+        status: { type: string, enum: [idle, queued, uploading, error, unknown] }
+        pending_files: { type: integer }
+        pending_bytes: { type: integer }
+        last_error: { type: string }
+        attempts: { type: integer }
+        desired_revision: { type: integer }
+        synced_revision: { type: integer }
+        generation: { type: integer }
+        updated_at: { type: string, format: date-time }
+        last_synced_at: { type: string, format: date-time }
+    RepoListItem:
+      type: object
+      required: [repo_id, owner, name, description, default_branch, object_format, connections, sync_status, generation, empty, updated_at]
+      properties:
+        repo_id: { type: string }
+        owner: { type: string }
+        name: { type: string }
+        description: { type: string }
+        default_branch: { type: string }
+        object_format: { type: string, enum: [sha1, sha256] }
+        connections:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectionView' }
+        sync_status: { type: string, enum: [synced, pending, error, unconfigured] }
+        generation: { type: integer }
+        empty: { type: boolean }
+        updated_at: { type: string, format: date-time }
+    RepoDetail:
+      type: object
+      required: [repo_id, owner, name, description, default_branch, object_format, connections, sync_status, generation, empty, created_at, updated_at, clone_url]
+      properties:
+        repo_id: { type: string }
+        owner: { type: string }
+        name: { type: string }
+        description: { type: string }
+        default_branch: { type: string }
+        object_format: { type: string, enum: [sha1, sha256] }
+        connections:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectionView' }
+        sync_status: { type: string, enum: [synced, pending, error, unconfigured] }
+        generation: { type: integer }
+        empty: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        clone_url: { type: string }
+    CreateRepoRequest:
+      type: object
+      required: [storages, name]
+      properties:
+        storages:
+          type: array
+          minItems: 1
+          items: { type: string }
+          description: Cloud connections to create the repository on simultaneously
+        storage: { type: string, description: Legacy single-storage alias accepted when `storages` is omitted }
+        owner: { type: string, description: Per-repository owner slug; defaults to server.default_owner }
+        name: { type: string }
+        description: { type: string, maxLength: 500 }
+        default_branch: { type: string, default: main }
+        object_format: { type: string, enum: [sha1, sha256], default: sha1 }
+    PatchRepoRequest:
+      type: object
+      properties:
+        owner: { type: string, description: Per-repository owner; propagated to every connected cloud }
+        description: { type: string, maxLength: 500 }
+        default_branch: { type: string }
+    TreeEntry:
+      type: object
+      required: [name, path, type, mode, oid, size]
+      properties:
+        name: { type: string }
+        path: { type: string }
+        type: { type: string, enum: [file, dir, commit] }
+        mode: { type: string }
+        oid: { type: string }
+        size: { type: integer }
+    ReadmeRef:
+      type: object
+      required: [name, path, oid]
+      properties:
+        name: { type: string }
+        path: { type: string }
+        oid: { type: string }
+    CommitSummary:
+      type: object
+      required: [sha, short_sha, subject, author_name, author_email, author_date, committer_name, committer_email, committer_date, parents]
+      properties:
+        sha: { type: string }
+        short_sha: { type: string }
+        subject: { type: string }
+        author_name: { type: string }
+        author_email: { type: string }
+        author_date: { type: string, format: date-time }
+        committer_name: { type: string }
+        committer_email: { type: string }
+        committer_date: { type: string, format: date-time }
+        parents:
+          type: array
+          items: { type: string }
+        body: { type: string }
+    RepoTreeResponse:
+      type: object
+      required: [ref, path, empty, commit, entries, readme]
+      properties:
+        ref: { type: string }
+        path: { type: string }
+        empty: { type: boolean }
+        commit: { oneOf: [{ $ref: '#/components/schemas/CommitSummary' }, { type: 'null' }] }
+        entries:
+          type: array
+          items: { $ref: '#/components/schemas/TreeEntry' }
+        readme: { oneOf: [{ $ref: '#/components/schemas/ReadmeRef' }, { type: 'null' }] }
+    BlobResponse:
+      type: object
+      required: [path, name, oid, mode, size, binary, truncated, download_url]
+      properties:
+        path: { type: string }
+        name: { type: string }
+        oid: { type: string }
+        mode: { type: string }
+        size: { type: integer }
+        binary: { type: boolean }
+        truncated: { type: boolean }
+        content: { type: string, description: Present for UTF-8 text files <= 1 MiB }
+        download_url: { type: string }
+    CommitsResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/CommitSummary' }
+        next_cursor: { type: [string, 'null'] }
+    DiffFile:
+      type: object
+      required: [path, additions, deletions]
+      properties:
+        path: { type: string }
+        additions: { type: integer }
+        deletions: { type: integer }
+        binary: { type: boolean }
+    DiffResponse:
+      type: object
+      required: [sha, files, patch, truncated]
+      properties:
+        sha: { type: string }
+        files:
+          type: array
+          items: { $ref: '#/components/schemas/DiffFile' }
+        patch: { type: string, description: Unified diff (may be truncated) }
+        truncated: { type: boolean }
+    RefInfo:
+      type: object
+      required: [name, ref, commit]
+      properties:
+        name: { type: string }
+        ref: { type: string }
+        commit: { type: string }
+        tag_oid: { type: string }
+        annotated: { type: boolean }
+        subject: { type: string }
+        date: { type: string, format: date-time }
+        is_default: { type: boolean }
+    BranchesResponse:
+      type: object
+      required: [default_branch, items]
+      properties:
+        default_branch: { type: string }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/RefInfo' }
+    TagsResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/RefInfo' }
+    SnapshotItem:
+      type: object
+      required: [generation, snapshot, created_at, writer, reason, refs_count, objects_count, blobs_count, size_bytes]
+      properties:
+        generation: { type: integer, description: Locally accepted revision/generation }
+        snapshot: { type: string }
+        created_at: { type: string, format: date-time }
+        writer: { type: string }
+        reason: { type: string, enum: [push, web, restore] }
+        refs_count: { type: integer }
+        objects_count: { type: integer }
+        blobs_count: { type: integer }
+        size_bytes: { type: integer }
+    SnapshotsResponse:
+      type: object
+      required: [items, current_generation, retention]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SnapshotItem' }
+        current_generation: { type: integer }
+        retention:
+          type: object
+          required: [keep_snapshots, keep_days]
+          properties:
+            keep_snapshots: { type: integer, examples: [100] }
+            keep_days: { type: integer, examples: [7] }
+    Job:
+      type: object
+      required: [id, type, status, created_at]
+      properties:
+        id: { type: string, examples: [job_0123456789abcdef] }
+        type: { type: string, enum: [gc, cache_rebuild] }
+        status: { type: string, enum: [pending, running, succeeded, failed] }
+        created_at: { type: string, format: date-time }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+        result:
+          description: 'GC returns `{retained_snapshots, removed_chain_snapshots, removed_orphan_snapshots, removed_packs}`; cache rebuild returns `{rebuilt: true}`.'
+          type: object
+          additionalProperties: true
+        error: { type: string }
+    CryptoStatus:
+      type: object
+      required: [go_version, tls_enabled, require_pq, min_tls_version, curves, is_pq_cert, policy]
+      properties:
+        go_version: { type: string }
+        tls_enabled: { type: boolean }
+        require_pq: { type: boolean }
+        min_tls_version: { type: string, const: TLS 1.3 }
+        curves:
+          type: array
+          items: { type: string, examples: [X25519MLKEM768] }
+        cert_key_algorithm: { type: string, examples: [ML-DSA-65] }
+        is_pq_cert: { type: boolean }
+        policy: { type: string }
+        warnings:
+          type: array
+          items: { type: string }
+    SystemStatus:
+      type: object
+      required: [version, commit, go_version, git_version, public_url, bind, uptime_seconds, cache, storages, jobs, incomplete, crypto]
+      properties:
+        version: { type: string }
+        commit: { type: string }
+        default_owner: { type: string }
+        go_version: { type: string }
+        git_version: { type: string }
+        public_url: { type: string }
+        bind: { type: string }
+        uptime_seconds: { type: integer }
+        cache:
+          type: object
+          required: [max_bytes, used_bytes]
+          properties:
+            max_bytes: { type: integer }
+            used_bytes: { type: integer }
+        storages:
+          type: array
+          items: { $ref: '#/components/schemas/StorageView' }
+        jobs:
+          type: array
+          items: { $ref: '#/components/schemas/Job' }
+        incomplete:
+          type: array
+          items: { type: string, examples: ['dav-demo: acme/demo (incomplete)'] }
+        crypto: { $ref: '#/components/schemas/CryptoStatus' }

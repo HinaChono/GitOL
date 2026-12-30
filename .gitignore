@@ -1,0 +1,64 @@
+# --- Local config and credentials (never commit real values) ---
+.env
+.env.*
+!.env.example
+gitol.toml
+configs/gitol.toml
+*.local.toml
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+auth.json
+credentials*
+
+# --- GitOL runtime data and caches (root-anchored so packages like internal/core/cache stay tracked) ---
+/.gitol/
+/data/
+/cache/
+/logs/
+/tmp/
+*.log
+
+# --- Go build/test artifacts ---
+/bin/
+/dist/
+/build/
+*.test
+*.exe
+coverage.out
+coverage.html
+*.prof
+
+# --- Web build/test artifacts and dependencies ---
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+web/.vite/
+web/coverage/
+web/playwright-report/
+web/test-results/
+web/blob-report/
+tests/e2e/.state/
+*.tsbuildinfo
+.vite/
+
+# --- Database/temp files ---
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+*.tmp
+.swp
+
+# --- Editors and OS ---
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini

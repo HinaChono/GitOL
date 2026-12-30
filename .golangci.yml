@@ -1,0 +1,63 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - ineffassign
+    - revive
+    - gosec
+    - misspell
+  settings:
+    errcheck:
+      # CLI output and best-effort Close/Remove cleanup calls are intentionally unchecked.
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+        - (io.Closer).Close
+        - os.Remove
+    revive:
+      rules:
+        - name: exported
+          disabled: true
+        - name: package-comments
+          disabled: true
+    staticcheck:
+      checks:
+        - all
+        - -QF1001
+        - -QF1003
+    gosec:
+      excludes:
+        - G101 # hardcoded credentials rule: no production secrets; tests use local fixtures.
+        - G204 # subprocess with variables: git binary and args are validated by design.
+        - G304 # file inclusion via variable: local data/cache/config paths are operator-controlled.
+        - G117 # struct field names matching secret patterns (S3 access_key config field).
+        - G104 # unhandled errors: production code is covered by errcheck; test helpers ignore cleanup errors.
+  exclusions:
+    paths:
+      - web
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+      - path: _test\.go
+        linters:
+          - gosec
+        text: "G30[126]:"
+      - text: "Error return value of `.*Close` is not checked"
+        linters:
+          - errcheck
+      - text: "Error return value is not checked"
+        linters:
+          - errcheck
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

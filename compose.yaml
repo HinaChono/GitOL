@@ -1,0 +1,50 @@
+# Local demo/development compose file.
+# Initialize once (config and auth live in the named volume):
+#   docker compose run --rm gitol init --config /data/gitol.toml --data-dir /data \
+#     --public-url http://localhost:7280
+# Then start the stack:
+#   docker compose up -d
+# S3-compatible (MinIO) and WebDAV (rclone) containers are optional under the
+# "storage" profile: `docker compose --profile storage up -d`.
+services:
+  gitol:
+    build:
+      context: .
+    image: gitol:dev
+    ports:
+      - "127.0.0.1:7280:7280"
+    environment:
+      GITOL_DATA_DIR: /data
+    volumes:
+      - gitol-data:/data
+    command: ["serve", "--config", "/data/gitol.toml"]
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:latest
+    profiles: ["storage"]
+    command: server /data --console-address ":9001"
+    environment:
+      # Set MINIO_ROOT_USER / MINIO_ROOT_PASSWORD in your shell or .env file.
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+
+  webdav:
+    image: rclone/rclone:latest
+    profiles: ["storage"]
+    # Set DAV_USER / DAV_PASS in your shell or .env file.
+    command: serve webdav /data --addr :8080 --user "${DAV_USER:?set DAV_USER}" --pass "${DAV_PASS:?set DAV_PASS}"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - webdav-data:/data
+
+volumes:
+  gitol-data:
+  minio-data:
+  webdav-data:

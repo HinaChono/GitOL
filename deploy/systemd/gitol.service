@@ -1,0 +1,20 @@
+[Unit]
+Description=GitOL cloud-native Git hosting service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gitol
+Group=gitol
+ExecStart=/usr/local/bin/gitol serve --config /etc/gitol/config.toml
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/gitol
+
+[Install]
+WantedBy=multi-user.target

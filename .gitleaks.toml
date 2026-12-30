@@ -1,0 +1,12 @@
+# gitleaks configuration for GitOL.
+# Extends the default ruleset and allowlists one synthetic integration-test
+# passphrase that trips the generic-api-key heuristic. It is a local-only test
+# fixture literal (never a real credential) used for an ephemeral TLS test server.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic local-only integration test fixture passphrase"
+regexes = [
+  '''integration-tls-pw-0001''',
+]
